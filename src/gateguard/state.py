@@ -140,8 +140,17 @@ def _read_unlocked() -> dict:
     result = dict(payload)
     read_files = result.get("read_files") or []
     gated = result.get("gated_targets") or []
-    result["read_files"] = list(read_files) if isinstance(read_files, list) else []
-    result["gated_targets"] = list(gated) if isinstance(gated, list) else []
+    # Elements are filtered to strings: one stray dict in gated_targets
+    # used to raise inside the gate (set() of an unhashable), and a hook
+    # that crashes does not block anything.
+    result["read_files"] = (
+        [x for x in read_files if isinstance(x, str)]
+        if isinstance(read_files, list) else []
+    )
+    result["gated_targets"] = (
+        [x for x in gated if isinstance(x, str)]
+        if isinstance(gated, list) else []
+    )
     return result
 
 

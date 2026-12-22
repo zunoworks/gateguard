@@ -24,7 +24,8 @@ DEFAULT_EDIT = (
     "4. If this file reads/writes data files, check one real record and confirm "
     "field names, structure, and date format align (use redacted values).\n\n"
     "Present the findings, then retry the same operation.\n\n"
-    "Note: parallel edits to the same file within 2 seconds are auto-blocked. "
+    "Note: the retry passes only after GateGuard observes that search being "
+    "run. A second call issued in the same batch as this one stays blocked. "
     "After presenting facts, retry one at a time."
 )
 
@@ -39,7 +40,8 @@ DEFAULT_WRITE = (
     "4. If this file will read/write data files, check one real record and confirm "
     "field names, structure, and date format align (use redacted values).\n\n"
     "Present the findings, then retry the same operation.\n\n"
-    "Note: parallel creates of the same file within 2 seconds are auto-blocked. "
+    "Note: the retry passes only after GateGuard observes that search being "
+    "run. A second call issued in the same batch as this one stays blocked. "
     "After presenting facts, retry one at a time."
 )
 
@@ -68,6 +70,36 @@ DEFAULT_BASH_UNINSURED = (
     "AI: do not work around this gate. Report the situation to the user and "
     "let them run the command themselves, or ask them to adjust "
     ".gateguard.yml (insurance.snapshot_pass) if they accept the risk."
+)
+
+DEFAULT_PENDING = (
+    "🛡️ GateGuard is still holding this operation on {file_path}.\n\n"
+    "It was paused earlier, and no investigation of this file has been "
+    "observed since. Calls issued in the same batch as the paused one, and "
+    "retries made without investigating, do not pass.\n\n"
+    "AI, before retrying:\n"
+    "Actually run the search the gate asked for — a Grep or Glob over this "
+    "file's directory (or the project), or a search that names the file. "
+    "Present the findings, then retry this operation on its own."
+)
+
+DEFAULT_PENDING_DESTRUCTIVE = (
+    "🛡️ GateGuard is still holding this command.\n\n"
+    "It was paused earlier, and nothing has been inspected since. Calls "
+    "issued in the same batch as the paused one, and retries made without "
+    "looking first, do not pass.\n\n"
+    "AI, before retrying:\n"
+    "Inspect what the command will affect with a read-only check (ls, "
+    "git status, Read, Grep). Present the findings, then retry this "
+    "command on its own."
+)
+
+DEFAULT_INTERNAL_ERROR = (
+    "🛡️ GateGuard hit an internal error and blocked this operation to stay "
+    "safe ({reason}).\n\n"
+    "AI: do not work around this. Tell the user GateGuard failed.\n"
+    "User: run `gateguard reset` to clear the session state. If it keeps "
+    "happening, set `enabled: false` in .gateguard.yml and report the error."
 )
 
 DEFAULT_BASH_ROUTINE = (
@@ -133,6 +165,19 @@ def insurance_promise(overrides: dict[str, str] | None = None) -> str:
 def bash_uninsured_gate(reason: str, overrides: dict[str, str] | None = None) -> str:
     template = (overrides or {}).get("bash_uninsured", DEFAULT_BASH_UNINSURED)
     return template.replace("{reason}", _sanitize_path(reason))
+
+
+def pending_gate_msg(file_path: str, overrides: dict[str, str] | None = None) -> str:
+    template = (overrides or {}).get("pending", DEFAULT_PENDING)
+    return template.replace("{file_path}", _sanitize_path(file_path))
+
+
+def pending_destructive_msg(overrides: dict[str, str] | None = None) -> str:
+    return (overrides or {}).get("pending_destructive", DEFAULT_PENDING_DESTRUCTIVE)
+
+
+def internal_error_msg(reason: str) -> str:
+    return DEFAULT_INTERNAL_ERROR.replace("{reason}", _sanitize_path(reason)[:120])
 
 
 def bash_routine_gate(overrides: dict[str, str] | None = None) -> str:

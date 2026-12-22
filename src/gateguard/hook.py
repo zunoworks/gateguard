@@ -14,12 +14,18 @@ Gate taxonomy:
       pre-destruction snapshot exists (v0.7.0 insurance — with
       insurance.snapshot_pass off, every attempt is denied as in v0.6.x).
       Routine Bash is gated once per session.
+
+A denied Edit/Write/destructive command is held, not approved: its retry
+passes only after investigation has been observed (PostToolUse tracker)
+since the deny, so a call issued in the same batch as the denied one
+cannot pass. Any internal error ends in an explicit deny (fail closed).
 """
 
 from __future__ import annotations
 
 import fnmatch
 import hashlib
+import io
 import json
 import os
 import re
@@ -29,11 +35,18 @@ from pathlib import Path
 from typing import Any
 
 from .audit import (
+    clear_pending,
     evidence_level,
+    get_pending,
+    grant_high_risk_pass,
     grant_scope_pass,
     is_trivial_change,
     matching_evidence,
+    observed_since,
+    post_deny_evidence,
     risk_tier,
+    set_pending,
+    valid_high_risk_pass,
     valid_scope_pass,
 )
 from .blast import analyze_blast, format_blast
@@ -61,6 +74,9 @@ from .messages import (
     elevated_addendum,
     high_risk_addendum,
     insurance_promise,
+    internal_error_msg,
+    pending_destructive_msg,
+    pending_gate_msg,
     write_gate_msg,
 )
 from .state import load_state, update_state
@@ -194,10 +210,16 @@ def _evidence_refs(file_path: str, state: dict, now: float) -> list[dict[str, An
     return refs
 
 
+def _same_call(pending: dict, tool_use_id: str) -> bool:
+    """The very call that was denied, replayed — never a retry."""
+    return bool(tool_use_id) and pending.get("tool_use_id") == tool_use_id
+
+
 def _handle_edit_or_write(
     tool_name: str,
     tool_input: dict[str, Any],
     cfg: Config,
+    tool_use_id: str = "",
 ) -> bool:
     """Returns True if the op was allowed AND should count toward bughunt tracking.
 
@@ -250,18 +272,9 @@ def _handle_edit_or_write(
         log_event(tool_name, tool_input, "disabled", "allow")
         return True
 
-    gated = set(state.get("gated_targets", []))
-    if file_path in gated:
-        # The gate already fired for this file; this is the post-ceremony
-        # retry (or a later edit). v0.6.0: the completed ceremony verifies
-        # the surrounding scope — grant the directory pass here.
-        if cfg.audit.scope_pass and not valid_scope_pass(file_path, state, now):
-            update_state(lambda s: grant_scope_pass(s, file_path, now))
-        log_event(tool_name, tool_input, "passed", "allow")
-        return True
-
     # v0.6.0 recognition audit — consult observed history before demanding
-    # the ceremony. Order: tier → trivial → evidence → scope pass.
+    # the ceremony. Order: tier → trivial → held retry → approved →
+    # evidence → scope pass.
     tier = risk_tier(tool_name, tool_input, file_path)
     if tier == "high" and not cfg.audit.high_risk_guard:
         tier = "normal"
@@ -271,6 +284,58 @@ def _handle_edit_or_write(
         # added to gated_targets: the next substantive edit is still gated.
         log_event(tool_name, tool_input, "trivial_pass", "allow")
         return False
+
+    # A denied operation is HELD, not approved. The retry is accepted only
+    # once investigation of this file has been observed after the deny —
+    # a sibling call from the same batch has none, so it cannot ride
+    # through on the first call's deny (the old "second edit passes" hole).
+    pending = get_pending(state, file_path)
+    if pending is not None:
+        released = not _same_call(pending, tool_use_id) and (
+            not cfg.gates.retry_requires_evidence
+            or bool(post_deny_evidence(file_path, state, pending["ts"], now))
+        )
+        if not released:
+            _deny(
+                pending_gate_msg(file_path, cfg.messages),
+                tool_name=tool_name,
+                tool_input=tool_input,
+                gate_type="fact_force_pending",
+            )
+            return False
+
+        def _approve(s: dict) -> dict:
+            clear_pending(s, file_path)
+            targets = list(s.get("gated_targets", []))
+            if file_path not in targets:
+                targets.append(file_path)
+            s["gated_targets"] = targets
+            if tier == "high":
+                grant_high_risk_pass(s, file_path, now)
+            if cfg.audit.scope_pass:
+                grant_scope_pass(s, file_path, now)
+            return s
+
+        update_state(_approve)
+        log_event(
+            tool_name, tool_input, "passed", "allow",
+            extra={"evidence": _evidence_refs(file_path, state, now)},
+        )
+        return True
+
+    gated = set(state.get("gated_targets", []))
+    # High-risk approval expires: session state alone never exempts an
+    # auth/payment/config file, only a recent completed ceremony does.
+    if file_path in gated and (
+        tier != "high" or valid_high_risk_pass(file_path, state, now)
+    ):
+        # The ceremony was completed for this file; this is a later edit.
+        # v0.6.0: the completed ceremony verifies the surrounding scope —
+        # keep the directory pass alive.
+        if cfg.audit.scope_pass and not valid_scope_pass(file_path, state, now):
+            update_state(lambda s: grant_scope_pass(s, file_path, now))
+        log_event(tool_name, tool_input, "passed", "allow")
+        return True
 
     if tier != "high":
         level = evidence_level(file_path, state, now)
@@ -308,14 +373,7 @@ def _handle_edit_or_write(
             log_event(tool_name, tool_input, "scope_pass", "allow")
             return True
 
-    def _mark(s: dict) -> dict:
-        targets = list(s.get("gated_targets", []))
-        if file_path not in targets:
-            targets.append(file_path)
-        s["gated_targets"] = targets
-        return s
-
-    update_state(_mark)
+    update_state(lambda s: set_pending(s, file_path, now, tool_use_id))
 
     if tool_name == "Edit":
         msg = edit_gate_msg(file_path, cfg.messages)
@@ -375,6 +433,7 @@ def _handle_destructive(
     cfg: Config,
     script_path: str | None = None,
     script_content: str | None = None,
+    tool_use_id: str = "",
 ) -> bool:
     """v0.7.0 insurance flow: deny once with measured facts, then allow
     the exact same command ONLY with a verified snapshot in hand.
@@ -398,18 +457,14 @@ def _handle_destructive(
 
     key = _destructive_key(command)
     state = load_state()
-    first_attempt = key not in set(state.get("gated_targets", []))
+    now = time.time()
+    approved = key in set(state.get("gated_targets", []))
+    pending = None if approved else get_pending(state, key)
+    first_attempt = not approved and pending is None
 
     if first_attempt or not cfg.insurance.snapshot_pass:
         if first_attempt:
-            def _mark(s: dict) -> dict:
-                targets = list(s.get("gated_targets", []))
-                if key not in targets:
-                    targets.append(key)
-                s["gated_targets"] = targets
-                return s
-
-            update_state(_mark)
+            update_state(lambda s: set_pending(s, key, now, tool_use_id))
         msg = bash_destructive_gate(cfg.messages)
         if script_path:
             msg += (
@@ -429,6 +484,33 @@ def _handle_destructive(
             extra=recon_extra,
         )
         return False
+
+    if pending is not None:
+        # Held since the deny. Released only by a look taken AFTER it — a
+        # second copy of the command in the same batch has none.
+        released = not _same_call(pending, tool_use_id) and (
+            not cfg.gates.retry_requires_evidence
+            or observed_since(state, pending["ts"])
+        )
+        if not released:
+            _deny(
+                pending_destructive_msg(cfg.messages),
+                tool_name="Bash",
+                tool_input=tool_input,
+                gate_type="destructive_pending",
+                extra=recon_extra,
+            )
+            return False
+
+        def _approve(s: dict) -> dict:
+            clear_pending(s, key)
+            targets = list(s.get("gated_targets", []))
+            if key not in targets:
+                targets.append(key)
+            s["gated_targets"] = targets
+            return s
+
+        update_state(_approve)
 
     # Retry of a command that already paid the ceremony — secure insurance.
     if recon and recon.outside_repo:
@@ -492,7 +574,9 @@ def _handle_destructive(
     return True
 
 
-def _handle_bash(tool_input: dict[str, Any], cfg: Config) -> bool:
+def _handle_bash(
+    tool_input: dict[str, Any], cfg: Config, tool_use_id: str = ""
+) -> bool:
     """Returns True if the op was allowed AND should count toward bughunt tracking."""
     command = tool_input.get("command", "")
     if not command:
@@ -529,7 +613,9 @@ def _handle_bash(tool_input: dict[str, Any], cfg: Config) -> bool:
     destructive_re = _compile_destructive(cfg)
     if cfg.gates.fact_force_bash_destructive:
         if destructive_re.search(command):
-            return _handle_destructive(command, tool_input, cfg)
+            return _handle_destructive(
+                command, tool_input, cfg, tool_use_id=tool_use_id
+            )
         # The command line looks clean — scan what it EXECUTES. This
         # closes the classic bypass: write the rm into a script, run
         # the script.
@@ -538,6 +624,7 @@ def _handle_bash(tool_input: dict[str, Any], cfg: Config) -> bool:
             return _handle_destructive(
                 command, tool_input, cfg,
                 script_path=script_path, script_content=script_content,
+                tool_use_id=tool_use_id,
             )
 
     if not cfg.gates.fact_force_bash_routine:
@@ -571,11 +658,61 @@ def main() -> None:
     try:
         raw = sys.stdin.read()
         data = json.loads(raw) if raw.strip() else {}
-    except (json.JSONDecodeError, ValueError):
-        data = {}
+    except (json.JSONDecodeError, ValueError) as exc:
+        # A payload we cannot read is an operation we cannot judge.
+        _fail_closed({}, exc)
+        return
+
+    # Fail closed. An uncaught exception exits non-zero without a
+    # decision, and the host treats that as "hook failed, carry on" —
+    # so a single malformed state value used to switch every gate off.
+    # Any internal error now ends in an explicit deny instead.
+    out = sys.stdout
+    buf = io.StringIO()
+    sys.stdout = buf
+    try:
+        _run(data)
+    except Exception as exc:  # noqa: BLE001 - deliberate catch-all
+        sys.stdout = out
+        _fail_closed(data, exc)
+        return
+    finally:
+        sys.stdout = out
+    out.write(buf.getvalue())
+
+
+def _fail_closed(data: Any, exc: Exception) -> None:
+    tool_name = data.get("tool_name", "") if isinstance(data, dict) else ""
+    tool_input = data.get("tool_input") if isinstance(data, dict) else None
+    try:
+        log_event(
+            str(tool_name), tool_input if isinstance(tool_input, dict) else {},
+            "internal_error", "deny",
+            extra={"error": f"{type(exc).__name__}: {exc}"[:300]},
+        )
+    except Exception:  # noqa: BLE001 - the trail must not undo the deny
+        pass
+    json.dump(
+        {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": internal_error_msg(type(exc).__name__),
+            }
+        },
+        sys.stdout,
+    )
+
+
+def _run(data: Any) -> None:
+    if not isinstance(data, dict):
+        raise TypeError("hook payload is not a JSON object")
 
     tool_name = data.get("tool_name", "")
     tool_input = data.get("tool_input") or {}
+    if not isinstance(tool_input, dict):
+        raise TypeError("tool_input is not a JSON object")
+    tool_use_id = str(data.get("tool_use_id", "") or "")
 
     cfg = load_config()
     if not cfg.enabled:
@@ -583,7 +720,9 @@ def main() -> None:
         return
 
     if tool_name in ("Edit", "Write"):
-        allowed = _handle_edit_or_write(tool_name, tool_input, cfg)
+        allowed = _handle_edit_or_write(
+            tool_name, tool_input, cfg, tool_use_id=tool_use_id
+        )
         if allowed and tool_name == "Write" and cfg.insurance.write_backup:
             # This Write is about to replace the file's entire content;
             # if the old content is uncommitted it exists nowhere else.
@@ -612,7 +751,7 @@ def main() -> None:
         return
 
     if tool_name == "Bash":
-        allowed = _handle_bash(tool_input, cfg)
+        allowed = _handle_bash(tool_input, cfg, tool_use_id=tool_use_id)
         if allowed and cfg.gates.bughunt_gate:
             command = (tool_input or {}).get("command", "")
             if is_bughunt_command(command, _compile_bughunt(cfg)):
