@@ -134,8 +134,27 @@ Restart Claude Code and the gate is active.
 | **Fact-force routine Bash** | First `Bash` per session (v0.6.0: read-only commands — `ls`, `cat`, `grep`, `git status`, safe pipes — bypass this gate entirely) | Quote the user's current instruction |
 | **Bughunt** (v0.4.0+, opt-in) | 3+ Edit/Write ops to non-docs files since the last test/build run | Run tests, verify the build, exercise the change on real input, check edge cases |
 
-Each gate fires once per target per session. After the facts are presented,
-the next attempt passes through.
+Each gate fires once per target per session. A denied Edit/Write or
+destructive command is then **held**: the retry passes only after GateGuard
+has *observed* investigation performed after the deny (a search covering the
+file for Edit/Write; any read-only look for a destructive command). A second
+call issued in the same batch as the denied one has nothing to show, so it
+stays denied — the model cannot ride through on a deny it has not read yet.
+(The routine-Bash gate is still a plain deny-once.)
+
+Searches count as evidence for a file only if they name it as a whole word
+and ran where they could see it (a directory containing it, or the same
+project), or explicitly scanned its directory. A scan of `/` or the home
+directory, or a same-named search in another tree, proves nothing.
+
+High-risk files (auth / payment / migration / `.env` / CI / GateGuard's own
+config) are re-gated: a completed ceremony opens a 10-minute approval window
+for that file, not a session-long exemption.
+
+If the hook itself fails (malformed payload, unreadable state, a bug), it
+**denies** with an explicit internal-error message instead of exiting — a
+crashed hook would otherwise let the operation through. `gateguard reset`
+clears the session state.
 
 ## Recognition audit (v0.6.0)
 
@@ -328,12 +347,13 @@ gates:
   fact_force_bash_routine: true
   bughunt_gate: false  # v0.4.0 opt-in — deny the 4th Edit/Write if tests haven't run
   readonly_bash_bypass: true  # v0.6.0 — ls/cat/grep/git status skip the routine gate
+  retry_requires_evidence: true  # a denied op stays held until investigation is observed after the deny
 
 audit:                  # v0.6.0 recognition audit (all default true)
   evidence_pass: true   # skip the gate when investigation was observed
   scope_pass: true      # 30-min directory pass after a gate pass
   trivial_pass: true    # comment-only edits skip the ceremony
-  high_risk_guard: true # auth/payment/migration/.env/CI: never exempted
+  high_risk_guard: true # auth/payment/migration/.env/CI: never exempted; approval lasts 10 min per file
 
 insurance:               # v0.7.0 destructive insurance + flight recorder
   snapshot_pass: true    # deny once, then allow only with a VERIFIED snapshot

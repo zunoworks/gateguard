@@ -48,6 +48,12 @@ class GateConfig:
     # the routine gate. Default ON — it only removes friction; the
     # detector answers "not read-only" whenever unsure.
     readonly_bash_bypass: bool = True
+    # A denied Edit/Write/destructive command stays held until GateGuard
+    # observes investigation performed AFTER the deny. This is what stops
+    # a second call issued in the same batch from passing before the AI
+    # has even seen the first deny. Turn off only if the PostToolUse
+    # tracker hook cannot be installed (nothing would ever be observed).
+    retry_requires_evidence: bool = True
 
 
 @dataclass
@@ -151,6 +157,7 @@ def load_config(start: Path | None = None) -> Config:
             "fact_force_bash_routine",
             "bughunt_gate",
             "readonly_bash_bypass",
+            "retry_requires_evidence",
         ):
             if key in gates_raw and isinstance(gates_raw[key], bool):
                 setattr(gc, key, gates_raw[key])
@@ -214,6 +221,10 @@ gates:
   # v0.6.0: read-only commands (ls / cat / grep / git status ...) skip
   # the routine gate entirely.
   readonly_bash_bypass: true
+  # A denied operation stays held until investigation is observed AFTER
+  # the deny — a retry issued in the same batch as the denied call cannot
+  # pass. Needs the PostToolUse tracker hook (installed by `gateguard init`).
+  retry_requires_evidence: true
 
 # v0.6.0: Recognition audit — gate decisions from OBSERVED tool history.
 audit:
@@ -226,7 +237,8 @@ audit:
   # Comment/blank-line-only edits pass without ceremony.
   trivial_pass: true
   # auth/payment/migration/.env/CI paths: never exempted by evidence, and
-  # the gate message adds an explicit user-confirmation demand.
+  # the gate message adds an explicit user-confirmation demand. Approval
+  # lasts 10 minutes per file, then the next operation is gated again.
   high_risk_guard: true
 
 # v0.7.0: Destructive insurance + flight-recorder audit trail.
@@ -258,7 +270,8 @@ destructive_bash_extra: []
 #     - "flutter analyze"
 bughunt_commands_extra: []
 
-# Override gate messages. Keys: edit, write, bash_destructive, bash_routine
+# Override gate messages. Keys: edit, write, bash_destructive, bash_routine,
+# pending, pending_destructive
 messages: {}
 
 # Paths to skip gating (glob). Matches against the file_path / command.

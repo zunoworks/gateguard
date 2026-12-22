@@ -21,6 +21,17 @@ def _invoke(monkeypatch: pytest.MonkeyPatch, payload: dict) -> dict | None:
     return json.loads(raw) if raw.strip() else None
 
 
+def _look(monkeypatch: pytest.MonkeyPatch, command: str = "git status") -> None:
+    """Simulate the PostToolUse tracker observing a read-only look — what
+    releases a held operation for its retry."""
+    from gateguard import read_tracker
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(
+        {"tool_name": "Bash", "tool_input": {"command": command}}
+    )))
+    read_tracker.main()
+
+
 def test_edit_without_read_is_denied(monkeypatch: pytest.MonkeyPatch) -> None:
     out = _invoke(
         monkeypatch,
@@ -123,6 +134,7 @@ def test_destructive_retry_passes_with_verified_snapshot(
     first = _invoke(monkeypatch, payload)
     assert first is not None  # ceremony
 
+    _look(monkeypatch)  # the retry is released only by a look taken after the deny
     second = _invoke(monkeypatch, payload)
     assert second is None  # insured pass
 
@@ -157,6 +169,7 @@ def test_destructive_retry_outside_repo_stays_denied(
     first = _invoke(monkeypatch, payload)
     assert first is not None
 
+    _look(monkeypatch)  # the retry is released only by a look taken after the deny
     second = _invoke(monkeypatch, payload)
     assert second is not None  # fail closed: uninsurable target
     reason = second["hookSpecificOutput"]["permissionDecisionReason"]
@@ -176,6 +189,7 @@ def test_destructive_retry_without_git_repo_stays_denied(
     first = _invoke(monkeypatch, payload)
     assert first is not None
 
+    _look(monkeypatch)  # the retry is released only by a look taken after the deny
     second = _invoke(monkeypatch, payload)
     assert second is not None
     reason = second["hookSpecificOutput"]["permissionDecisionReason"]
@@ -202,6 +216,7 @@ def test_script_bypass_is_scanned_and_gated(
     assert "measured the blast radius" in reason
 
     # Retry follows the same insured path as command-line destruction.
+    _look(monkeypatch)  # the retry is released only by a look taken after the deny
     second = _invoke(monkeypatch, payload)
     assert second is None
 
