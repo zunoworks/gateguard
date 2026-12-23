@@ -320,6 +320,82 @@ a single edit, so step-by-step refactors of one function don't trip the
 gate. These defaults keep the signal-to-noise ratio high without needing
 per-project config.
 
+## Held retries, stricter evidence, fail-closed (v0.8.0)
+
+v0.7.0 marked a denied operation as approved at the moment of the deny.
+Four holes followed from that and from loose matching, each reproduced
+before it was closed. v0.8.0 keeps the design — evidence ledger, blast
+recon, snapshot insurance, audit trail — and tightens it.
+
+### Changed
+
+- **Denied operations are held, not approved.** The retry of a denied
+  Edit/Write passes only after a search covering that file is observed
+  *after* the deny; the retry of a denied destructive command passes
+  only after some read-only look (`ls`, `git status`, Read, Grep) is
+  observed after the deny. A call issued in the same batch as the denied
+  one has nothing to show and stays denied, and the same `tool_use_id`
+  never passes twice.
+- **Evidence matching is stricter.** A search vouches for a file only if
+  it names the file as a whole word *and* ran where it could see it (a
+  directory containing it, or the same project), or explicitly scanned
+  the file's directory. Scans of `/` or the home directory, and
+  same-named searches in another tree, no longer count. Generic names
+  (`utils`, `index`, `__init__`, …) are identified by their parent
+  directory instead.
+- **High-risk files are re-gated.** A completed ceremony opens a
+  10-minute approval window for that file, not a session-long exemption.
+  State written by v0.7.0 carries no exemption across the upgrade.
+- **The hook fails closed.** An internal error, an unreadable payload or
+  a malformed payload ends in an explicit deny instead of a crash — a
+  crashed hook blocks nothing.
+
+### Added
+
+- `gates.retry_requires_evidence` (default `true`) — turns the
+  held-retry rule off.
+- Gate types `fact_force_pending`, `destructive_pending` and
+  `internal_error` in the audit trail; ledger entries record the `cwd`
+  the tool ran in.
+- Message override keys `pending` and `pending_destructive`.
+
+### Fixed
+
+- A second edit of the same file in the same batch passed before the
+  model had read the first deny.
+- Non-string entries in session state raised inside the gate, and the
+  resulting crash let the operation through.
+- The Edit/Write gate messages claimed parallel edits "within 2 seconds
+  are auto-blocked". Nothing implemented that; the messages now describe
+  what the gate actually does.
+
+### Upgrading
+
+- Installs made with `gateguard init` (v0.6.0 or later) need no change.
+- The held-retry rule depends on the `PostToolUse` tracker hook. Where
+  that hook is missing, or still registered for `Read` only (pre-v0.6.0),
+  nothing releases a held operation and every retry stays denied. Re-run
+  `gateguard init`, or set `gates.retry_requires_evidence: false` in
+  `.gateguard.yml`.
+- Expect one more round trip than before when the model retries without
+  investigating: the second deny tells it what to run.
+
+### Known gaps
+
+- The routine-Bash gate is still a plain deny-once, so a second routine
+  command in the same batch passes.
+- If a batch interleaves a read between two edits of the same file, the
+  second edit may be released, depending on the order hooks run in.
+- Releasing a held destructive command takes *some* read-only look, not
+  one related to the target. Snapshot verification is still mandatory
+  afterwards.
+- The session is still identified from the environment rather than the
+  payload's `session_id`, the destructive-command key is not bound to
+  the working directory or script content, and `NotebookEdit` is not
+  gated.
+- Not yet verified inside a live Claude Code session, and PainBench has
+  not been re-run on this version.
+
 ## Why "verify data schemas"?
 
 In our A/B test, both agents (gated and ungated) wrote code that assumed
@@ -347,7 +423,7 @@ gates:
   fact_force_bash_routine: true
   bughunt_gate: false  # v0.4.0 opt-in — deny the 4th Edit/Write if tests haven't run
   readonly_bash_bypass: true  # v0.6.0 — ls/cat/grep/git status skip the routine gate
-  retry_requires_evidence: true  # a denied op stays held until investigation is observed after the deny
+  retry_requires_evidence: true  # v0.8.0 — a denied op stays held until investigation is observed after the deny
 
 audit:                  # v0.6.0 recognition audit (all default true)
   evidence_pass: true   # skip the gate when investigation was observed
